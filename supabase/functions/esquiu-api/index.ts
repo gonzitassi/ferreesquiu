@@ -1,3 +1,4 @@
+import { purchasingApi } from "./purchasing.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.0";
 import { DEFAULTS } from "./defaults.mjs";
 
@@ -45,12 +46,22 @@ function stockQuantity(value: unknown, label: string, allowZero = true) {
   return Math.round(value * 1000) / 1000;
 }
 function stockItem(row: any, rule?: any) {
-  return { sku: row.sku, name: row.product_name, brand: row.brand || "", category: row.category, stock: row.current_stock == null ? null : Number(row.current_stock), minStock: (rule?.min_stock ?? row.min_stock) == null ? null : Number(rule?.min_stock ?? row.min_stock), supplier: rule?.supplier_override?.trim() || row.supplier || "", suggestedQty: rule?.suggested_quantity == null ? null : Number(rule.suggested_quantity), priceCents: Number(row.price_cents) };
+  return { sku: row.sku, name: row.product_name, brand: row.brand || "", productCode: row.product_code || row.sku, category: row.category, stock: row.current_stock == null ? null : Number(row.current_stock), minStock: (rule?.min_stock ?? row.min_stock) == null ? null : Number(rule?.min_stock ?? row.min_stock), supplier: rule?.supplier_override?.trim() || row.supplier || "", suggestedQty: rule?.suggested_quantity == null ? null : Number(rule.suggested_quantity), priceCents: Number(row.price_cents) };
+}
+async function loadStockRules(rows:any[],columns:string) {
+  const rules:any[]=[];
+  for(let i=0;i<rows.length;i+=100)rules.push(...await data<any[]>(db.from("stock_item_rules").select(columns).in("sku",rows.slice(i,i+100).map(row=>row.sku))));
+  return rules;
 }
 async function latestStockSource() {
-  const snapshot = await data<any>(db.from("stock_snapshots").select("id,source,item_count,imported_by,imported_at").order("imported_at", { ascending: false }).limit(1).maybeSingle());
+  const snapshot = await data<any>(db.from("stock_snapshots").select("id,source,item_count,imported_by,imported_at").gt("imported_at",0).order("imported_at", { ascending: false }).order("id",{ascending:false}).limit(1).maybeSingle());
   if (snapshot) {
-    const rows = await data<any[]>(db.from("stock_snapshot_items").select("sku,product_name,category,current_stock,min_stock,supplier,price_cents").eq("snapshot_id", snapshot.id).order("product_name").limit(500));
+    const rows:any[]=[];
+    for(let start=0;start<5000;start+=500){
+      const page=await data<any[]>(db.from("stock_snapshot_items").select("sku,product_name,brand,product_code,category,current_stock,min_stock,supplier,price_cents").eq("snapshot_id",snapshot.id).order("sku").range(start,start+499));rows.push(...page);if(page.length<500)break;
+    }
+    if(rows.length!==Number(snapshot.item_count))fail(409,"La importación está incompleta o supera el límite. Cargá un archivo completo.");
+    rows.sort((a,b)=>a.product_name.localeCompare(b.product_name,"es"));
     return { snapshot, rows, sample: false };
   }
   const sample = await data<any[]>(db.rpc("esquiu_alegon_muestra"));
@@ -58,6 +69,7 @@ async function latestStockSource() {
   return { snapshot: null, rows, sample: true };
 }
 async function replenishmentApi(route: string, method: string, req: Request, user: any, origin: string) {
+  if(route.startsWith("/api/admin/replenishment/purchasing")) return await purchasingApi({route,method,req,user,origin,db,data,body,fail,text,cents,now,json,audit,latestStockSource,stockQuantity});
   const base = "/api/admin/replenishment";
   if (route === `${base}/alegon-sample` && method === "GET") {
     const rows = await data<any[]>(db.rpc("esquiu_alegon_muestra"));
@@ -65,7 +77,7 @@ async function replenishmentApi(route: string, method: string, req: Request, use
   }
   if (route === base && method === "GET") {
     const { snapshot, rows: sourceRows, sample } = await latestStockSource();
-    const rules = sourceRows.length ? await data<any[]>(db.from("stock_item_rules").select("sku,min_stock,supplier_override,suggested_quantity").in("sku", sourceRows.map(row => row.sku))) : [];
+    const rules = await loadStockRules(sourceRows,"sku,min_stock,supplier_override,suggested_quantity");
     const bySku = new Map(rules.map(rule => [rule.sku, rule]));
     const items = sourceRows.map(row => stockItem(row, bySku.get(row.sku)));
     const orders = await data<any[]>(db.from("replenishment_orders").select("id,code,supplier,status,item_count,total_cents,created_by,created_at,sent_at,received_at").order("created_at", { ascending: false }).limit(100));
@@ -74,11 +86,11 @@ async function replenishmentApi(route: string, method: string, req: Request, use
     return json({ snapshot: snapshot ? { ...snapshot, importedAt: Number(snapshot.imported_at) } : null, sample, items, orders: orders.map(order => ({ id: order.id, code: order.code, supplier: order.supplier, status: order.status, itemCount: order.item_count, totalCents: order.total_cents == null ? null : Number(order.total_cents), createdBy: order.created_by, createdAt: Number(order.created_at), sentAt: order.sent_at == null ? null : Number(order.sent_at), receivedAt: order.received_at == null ? null : Number(order.received_at), items: (linesByOrder.get(order.id) || []).map(line => ({ sku: line.sku, name: line.product_name, quantity: Number(line.quantity), unitPriceCents: line.unit_price_cents == null ? null : Number(line.unit_price_cents) })) })) }, 200, origin);
   }
   if (route === `${base}/import` && method === "POST") {
-    const p = await body(req, 1_500_000); if (!Array.isArray(p.rows) || !p.rows.length || p.rows.length > 500) fail(400, "Importá entre 1 y 500 productos por archivo.");
+    const p = await body(req, 4_000_000); if (!Array.isArray(p.rows) || !p.rows.length || p.rows.length > 2500) fail(400, "Importá entre 1 y 2500 productos por archivo.");
     const source = text(p.source || "Importación manual", "el nombre del archivo", 150), seen = new Set<string>();
-    const rows = p.rows.map((row: any, index: number) => { const sku = text(row.sku, `el código de la fila ${index + 1}`, 80), key = sku.toLocaleUpperCase("es-AR"); if (seen.has(key)) fail(400, `Código repetido: ${sku}.`); seen.add(key); return { sku, product_name: text(row.name, `el nombre de ${sku}`, 240), category: text(row.category || "", `la categoría de ${sku}`, 100, false), current_stock: stockQuantity(row.stock, `el stock de ${sku}`), min_stock: row.minStock == null ? null : stockQuantity(row.minStock, `el mínimo de ${sku}`), supplier: text(row.supplier || "", `el proveedor de ${sku}`, 180, false), price_cents: cents(row.priceCents, `el precio de ${sku}`) }; });
-    const snapshotId = id(), time = now(); await data(db.from("stock_snapshots").insert({ id: snapshotId, source, item_count: rows.length, imported_by: user.email, imported_at: time }));
-    try { await data(db.from("stock_snapshot_items").insert(rows.map(row => ({ ...row, snapshot_id: snapshotId })))); } catch (error) { await db.from("stock_snapshots").delete().eq("id", snapshotId); throw error; }
+    const rows = p.rows.map((row: any, index: number) => { const sku = text(row.sku, `el código de la fila ${index + 1}`, 80), key = sku.toLocaleUpperCase("es-AR"); if (seen.has(key)) fail(400, `Código repetido: ${sku}.`); seen.add(key); return { sku, product_name: text(row.name, `el nombre de ${sku}`, 240), brand:text(row.brand||"", "la marca",100,false), product_code:text(row.productCode||sku,"el código de fabricante",100,false), category: text(row.category || "", `la categoría de ${sku}`, 100, false), current_stock: stockQuantity(row.stock, `el stock de ${sku}`), min_stock: row.minStock == null ? null : stockQuantity(row.minStock, `el mínimo de ${sku}`), supplier: text(row.supplier || "", `el proveedor de ${sku}`, 180, false), price_cents: cents(row.priceCents, `el precio de ${sku}`) }; });
+    const snapshotId = id(), time = now(); await data(db.from("stock_snapshots").insert({ id: snapshotId, source, item_count: rows.length, imported_by: user.email, imported_at: 0 }));
+    try { for(let i=0;i<rows.length;i+=250) await data(db.from("stock_snapshot_items").insert(rows.slice(i,i+250).map(row=>({...row,snapshot_id:snapshotId})))); await data(db.from("stock_snapshots").update({imported_at:now()}).eq("id",snapshotId)); } catch (error) { await db.from("stock_snapshots").delete().eq("id", snapshotId); throw error; }
     await audit(user, "stock-import", snapshotId, { source, count: rows.length, mode: "manual-read-only" }); return json({ saved: true, count: rows.length, importedAt: time }, 201, origin);
   }
   const ruleMatch = route.match(/^\/api\/admin\/replenishment\/rules\/([^/]+)$/);
@@ -93,15 +105,15 @@ async function replenishmentApi(route: string, method: string, req: Request, use
     const p = await body(req, 100_000); if (!Array.isArray(p.items) || !p.items.length || p.items.length > 200) fail(400, "Elegí entre 1 y 200 productos para el pedido.");
     const { rows: sourceRows, sample } = await latestStockSource();
     if (!sourceRows.length) fail(409, "Importá primero un archivo de stock.");
-    const rules = await data<any[]>(db.from("stock_item_rules").select("sku,supplier_override").in("sku", sourceRows.map(row => row.sku)));
+    const rules = await loadStockRules(sourceRows,"sku,supplier_override");
     const bySku = new Map(sourceRows.map(row => [row.sku, row])), ruleBySku = new Map(rules.map(rule => [rule.sku, rule])), groups = new Map<string, any[]>(), seen = new Set<string>();
-    for (const item of p.items) { const sku = text(item.sku, "el código", 80); if (seen.has(sku)) fail(400, `Producto repetido: ${sku}.`); seen.add(sku); const source = bySku.get(sku); if (!source) fail(409, `El producto ${sku} ya no está en el último snapshot. Actualizá la página.`); const quantity = stockQuantity(item.quantity, `la cantidad para ${sku}`, false), supplier = ruleBySku.get(sku)?.supplier_override?.trim() || source.supplier || "Sin proveedor", list = groups.get(supplier) || []; if (sample && supplier === "Sin proveedor") fail(400, `Asigná y guardá el proveedor de ${sku} antes de preparar el pedido.`); list.push({ sku, product_name: source.product_name, quantity, unit_price_cents: sample ? null : Number(source.price_cents) }); groups.set(supplier, list); }
+    for (const item of p.items) { const sku = text(item.sku, "el código", 80); if (seen.has(sku)) fail(400, `Producto repetido: ${sku}.`); seen.add(sku); const source = bySku.get(sku); if (!source) fail(409, `El producto ${sku} ya no está en el último snapshot. Actualizá la página.`); const quantity = stockQuantity(item.quantity, `la cantidad para ${sku}`, false), supplier = ruleBySku.get(sku)?.supplier_override?.trim() || source.supplier || "Sin proveedor", list = groups.get(supplier) || []; if (supplier === "Sin proveedor") fail(400, `Asigná y guardá el proveedor de ${sku} antes de preparar el pedido.`); list.push({ sku, product_name: source.product_name, quantity, unit_price_cents: null }); groups.set(supplier, list); }
     const created: any[] = [];
-    for (const [supplier, lines] of groups) { const orderId = id(), time = now(), code = `REP-${orderId.slice(0, 8).toUpperCase()}`, total = sample ? null : lines.reduce((sum, line) => sum + Math.round(line.unit_price_cents * line.quantity), 0); await data(db.from("replenishment_orders").insert({ id: orderId, code, supplier, status: "draft", item_count: lines.length, total_cents: total, created_by: user.email, created_at: time })); try { await data(db.from("replenishment_order_items").insert(lines.map(line => ({ ...line, order_id: orderId })))); } catch (error) { await db.from("replenishment_orders").delete().eq("id", orderId); throw error; } created.push({ id: orderId, code, supplier, itemCount: lines.length, totalCents: total }); }
+    for (const [supplier, lines] of groups) { const orderId = id(), time = now(), code = `REP-${orderId.slice(0, 8).toUpperCase()}`, total = null; await data(db.from("replenishment_orders").insert({ id: orderId, code, supplier, status: "draft", item_count: lines.length, total_cents: total, created_by: user.email, created_at: time })); try { await data(db.from("replenishment_order_items").insert(lines.map(line => ({ ...line, order_id: orderId })))); } catch (error) { await db.from("replenishment_orders").delete().eq("id", orderId); throw error; } created.push({ id: orderId, code, supplier, itemCount: lines.length, totalCents: total }); }
     await audit(user, "replenishment-order", created.map(order => order.code).join(","), { suppliers: created.length, products: p.items.length }); return json({ created: created.length, orders: created }, 201, origin);
   }
   const orderMatch = route.match(/^\/api\/admin\/replenishment\/orders\/([0-9a-f-]{36})$/);
-  if (orderMatch && method === "PUT") { const p = await body(req, 3000), order = await data<any>(db.from("replenishment_orders").select("id,status").eq("id", orderMatch[1]).maybeSingle()); if (!order) fail(404, "No encontramos el pedido a proveedor."); const next = p.status, allowed: Record<string, string> = { draft: "sent", sent: "received" }; if (allowed[order.status] !== next) fail(409, "El pedido solo puede pasar de borrador a enviado y luego a recibido."); const time = now(), update = next === "sent" ? { status: next, sent_at: time } : { status: next, received_at: time }, changed = await data<any[]>(db.from("replenishment_orders").update(update).eq("id", order.id).eq("status", order.status).select("id")); if (!changed.length) fail(409, "Otra persona cambió el estado del pedido. Actualizá la vista."); await audit(user, "replenishment-status", order.id, { from: order.status, to: next }); return json({ saved: true, status: next }, 200, origin); }
+  if (orderMatch && method === "PUT") { const p = await body(req, 3000), order = await data<any>(db.from("replenishment_orders").select("id,status").eq("id", orderMatch[1]).maybeSingle()); if (!order) fail(404, "No encontramos el pedido a proveedor."); const next = p.status, allowed: Record<string, string[]> = { draft: ["sent","cancelled"], sent: ["received","cancelled"] }; if (!allowed[order.status]?.includes(next)) fail(409, "El estado del pedido no permite esta acción."); const time = now(), update = next === "sent" ? { status: next, sent_at: time } : next === "received" ? { status: next, received_at: time } : {status:next}, changed = await data<any[]>(db.from("replenishment_orders").update(update).eq("id", order.id).eq("status", order.status).select("id")); if (!changed.length) fail(409, "Otra persona cambió el estado del pedido. Actualizá la vista."); await audit(user, "replenishment-status", order.id, { from: order.status, to: next }); return json({ saved: true, status: next }, 200, origin); }
   fail(404, "Recurso de reposición no encontrado.");
 }
 
@@ -159,7 +171,7 @@ async function api(req: Request, origin: string) {
     if (route === "/api/admin/coupons" && method === "GET") return json(await data(db.from("coupons").select("*").order("code")),200,origin);
     if (route === "/api/admin/coupons" && method === "PUT") { const p=await body(req,3000),code=text(p.code,"el cupón",40).toUpperCase(); if(!/^[A-Z0-9_-]+$/.test(code)||!Number.isInteger(p.percent)||p.percent<1||p.percent>100)fail(400,"Revisá el código y el descuento (1 a 100%)."); if(p.expiresAt!==null&&!Number.isSafeInteger(p.expiresAt))fail(400,"Vencimiento inválido."); await data(db.from("coupons").upsert({code,percent:p.percent,active:!!p.active,expires_at:p.expiresAt??null,version:1},{onConflict:"code"})); await audit(user,"coupon",code); return json({saved:true},200,origin); }
     if (route === "/api/admin/audit" && method === "GET") { if (!["owner","admin"].includes(user.role)) fail(403,"No tenés acceso al historial."); return json(await data(db.from("audit").select("*").order("created_at",{ascending:false}).limit(200)),200,origin); }
-    if (route === "/api/admin/backup" && method === "GET") { if (!["owner","admin"].includes(user.role)) fail(403,"No tenés permiso para exportar."); const tables=["products","orders","order_items","settings","staff","media","audit","imports","coupons","stock_snapshots","stock_snapshot_items","stock_item_rules","replenishment_orders","replenishment_order_items"]; const result:any={format:"esquiu-backup-v1",createdAt:now(),stockMode:"untracked",tables:{}}; for(const t of tables)result.tables[t]=await data(db.from(t).select("*")); for(const o of result.tables.orders){delete o.token_hash;delete o.request_hash;delete o.idempotency_key} return new Response(JSON.stringify(result),{headers:{"content-type":"application/json","content-disposition":"attachment; filename=esquiu-backup.json","access-control-allow-origin":origin,"cache-control":"no-store"}}); }
+    if (route === "/api/admin/backup" && method === "GET") { if (!["owner","admin"].includes(user.role)) fail(403,"No tenés permiso para exportar."); const tables=["products","orders","order_items","settings","staff","media","audit","imports","coupons","stock_snapshots","stock_snapshot_items","stock_item_rules","replenishment_orders","replenishment_order_items","purchasing_suppliers","purchasing_offers"]; const result:any={format:"esquiu-backup-v1",createdAt:now(),stockMode:"untracked",tables:{}}; for(const t of tables)result.tables[t]=await data(db.from(t).select("*")); for(const o of result.tables.orders){delete o.token_hash;delete o.request_hash;delete o.idempotency_key} return new Response(JSON.stringify(result),{headers:{"content-type":"application/json","content-disposition":"attachment; filename=esquiu-backup.json","access-control-allow-origin":origin,"cache-control":"no-store"}}); }
     fail(404,"Recurso no encontrado.");
   } catch (e) { if (e instanceof HttpError) return json({error:e.message},e.status,origin); console.error("Error de API",route,e); return json({error:"No pudimos completar la operación. Tus cambios no se descartaron; volvé a intentar."},503,origin); }
 }
@@ -168,5 +180,6 @@ async function importRows(p: any, user: any, preview: boolean, origin: string) {
 async function upload(req: Request, user: any, origin: string) { const type=req.headers.get("content-type")||"", raw=new Uint8Array(await req.arrayBuffer()); if(!new Set(["image/png","image/jpeg","image/webp"]).has(type))fail(400,"Usá PNG, JPG o WebP."); if(raw.length<12||raw.length>5_000_000)fail(413,"La imagen está vacía o supera los 5 MB."); const sig=Array.from(raw.slice(0,12));const ok=type==="image/png"?sig.slice(0,8).join(",")==="137,80,78,71,13,10,26,10":type==="image/jpeg"?sig[0]===255&&sig[1]===216&&sig[2]===255:String.fromCharCode(...sig.slice(0,4))==="RIFF"&&String.fromCharCode(...sig.slice(8,12))==="WEBP";if(!ok)fail(400,"El contenido no coincide con el formato de la imagen.");const mediaId=id(),key=`images/${mediaId}`,name=text(req.headers.get("x-file-name")||"imagen","el nombre",180);const uploaded=await db.storage.from("esquiu-images").upload(key,raw,{contentType:type,upsert:false});if(uploaded.error)throw Error(uploaded.error.message);const url=db.storage.from("esquiu-images").getPublicUrl(key).data.publicUrl;try{await data(db.from("media").insert({id:mediaId,key,content_type:type,size:raw.length,name,created_by:user.email,created_at:now()}));await audit(user,"upload",mediaId);}catch(e){await db.storage.from("esquiu-images").remove([key]);throw e;}return json({id:mediaId,url},201,origin); }
 
 Deno.serve(async req => { const origin=req.headers.get("origin")||""; if(origin&&!origins.has(origin))return json({error:"Origen no permitido."},403); if(req.method==="OPTIONS")return new Response(null,{status:204,headers:{"access-control-allow-origin":origin,"access-control-allow-methods":"GET,POST,PUT,OPTIONS","access-control-allow-headers":"authorization, apikey, content-type, idempotency-key, x-file-name, x-esquiu-admin","access-control-max-age":"86400","vary":"Origin"}}); return await api(req,origin||"https://gonzitassi.github.io"); });
+
 
 

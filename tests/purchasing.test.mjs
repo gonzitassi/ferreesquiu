@@ -1,0 +1,15 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {matchCatalog,classifyStock,suggestedQuantity,availableOffers,purchaseRows,priceCents} from '../web/admin/purchasing-model.js';
+import {parsePrices} from '../web/admin/purchasing.js';
+const first={sku:'425',name:'Filtro Wega',brand:'Wega',productCode:'FAP-4054/3',stock:0,minStock:3},second={sku:'426',name:'Filtro Fram',brand:'Fram',productCode:'FAP-4054/3',stock:2,minStock:3};
+const supplier={id:'a',name:'A',active:true,lead_days:2},supplier2={id:'b',name:'B',active:true,lead_days:1};
+const base={sku:'425',available:true,valid_until:'2027-01-01',purchase_cents:1000};
+test('código de proveedor repetido requiere marca o ID',()=>{assert.equal(matchCatalog([first,second],{code:'FAP-4054/3'}),null);assert.equal(matchCatalog([first,second],{brand:'wega',code:'FAP-4054/3'}),first);assert.equal(matchCatalog([first,second],{id:'426'}),second);});
+test('no confunde sufijos ni un ID contradictorio',()=>{assert.equal(matchCatalog([first],{brand:'Wega',code:'FAP-4054/2'}),null);assert.equal(matchCatalog([first],{id:'425',brand:'Fram'}),null);assert.equal(matchCatalog([first,{...first,sku:'427'}],{brand:'Wega',code:'FAP-4054/3'}),null);});
+test('quiebre, stock bajo, sin dato, mínimos no configurados',()=>{assert.equal(classifyStock(first),'critical');assert.equal(classifyStock(second),'low');assert.equal(classifyStock({...first,stock:null}),'unknown');assert.equal(classifyStock({...first,stock:5,minStock:null}),'unconfigured');});
+test('sugerencia explícita prevalece; objetivo doble del mínimo',()=>{assert.equal(suggestedQuantity(first),6);assert.equal(suggestedQuantity({...first,suggestedQty:11}),11);assert.equal(suggestedQuantity({...first,minStock:null}),null);});
+test('sólo costos vigentes y confirmados, orden ascendente',()=>{let result=availableOffers(first,[{...base,supplier_id:'a'},{...base,supplier_id:'b',purchase_cents:900},{...base,supplier_id:'b',purchase_cents:1,available:false},{...base,supplier_id:'a',purchase_cents:2,valid_until:'2025-01-01'}],[supplier,supplier2],'2026-12-18');assert.deepEqual(result.map(o=>o.purchase_cents),[900,1000]);});
+test('reposición identifica pedidos abiertos',()=>{let result=purchaseRows({items:[first,second],orders:[{status:'sent',items:[{sku:'425'}]}]},[{...base,supplier_id:'a'}],[supplier],'2026-12-18');assert.equal(result[0].alreadyOrdered,true);assert.equal(result[1].alreadyOrdered,false);});
+test('precio argentino y decimal',()=>{assert.equal(priceCents('$ 12.500,50'),1250050);assert.equal(priceCents('12500.50'),1250050);assert.equal(priceCents(12.5),1250);assert.throws(()=>priceCents('0'));});
+test('importación rechaza código ambiguo, filas duplicadas y marca contradictoria',async()=>{const file={name:'precios.csv',size:100,text:async()=> 'ID ALEGON;codigo;marca;precio\n425;FAP-4054/3;Wega;100\n426;FAP-4054/3;Wega;200\n425;FAP-4054/3;Wega;100\n;FAP-4054/3;;300'};const r=await parsePrices(file,[first,second],'2027-01-01',true);assert.equal(r.valid.length,1);assert.equal(r.invalid.length,3);assert.equal(r.valid[0].purchaseCents,10000);});
