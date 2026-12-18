@@ -1,4 +1,4 @@
-import { renderReplenishment, setReplenishmentHandlers } from './replenishment.js?v=diseno-reposicion2';
+import { renderReplenishment, setReplenishmentHandlers } from './replenishment.js?v=compras1';
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),money=c=>new Intl.NumberFormat('es-AR',{style:'currency',currency:'ARS'}).format(c/100),date=t=>new Date(t).toLocaleString('es-AR');
 const statusNames={pending:'A confirmar',confirmed:'Disponibilidad confirmada',awaiting_payment:'Esperando pago',paid:'Pago registrado',fulfilled:'Entregado',cancelled:'Cancelado'};
 let session,products=[],cfg={},importData,importPreview,currentOrder,toastTimer,renderVersion=0,officeModule;
@@ -53,4 +53,5 @@ document.addEventListener('submit',async e=>{if(e.target.id==='office-instructio
  if(form.id==='couponForm'){await api('coupons',{method:'PUT',body:{code:values.code,percent:Number(values.percent),expiresAt:values.expires?new Date(values.expires+'T23:59:59-03:00').getTime():null,active:true}});toast('Cupón guardado');await render()}
  }catch(error){if(err){err.textContent=error.message;err.hidden=false}else toast(error.message)}finally{if(button)button.disabled=false}});
 document.addEventListener('click',async e=>{if(e.target.closest('#createOwnerAccess')){const form=document.querySelector('#authLogin'),values=Object.fromEntries(new FormData(form));try{if(values.email.toLowerCase()!=='gonzitassi@gmail.com')throw Error('Ingresá gonzitassi@gmail.com para crear el acceso inicial.');await EsquiuApi.signUp(values.email,values.password);await signin('Cuenta creada. Revisá el email para confirmar el acceso y después iniciá sesión.')}catch(error){await signin(error.message)}return}if(e.target.closest('#signOut')){e.preventDefault();await EsquiuApi.signOut();session=null;await signin('')}});window.addEventListener('hashchange',()=>{if(session)render()});$('#editor').querySelector('.close').addEventListener('click',()=>$('#editor').close());setReplenishmentHandlers({api,toast});await init();
+
 
